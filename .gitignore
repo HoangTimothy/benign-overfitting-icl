@@ -7,4 +7,6 @@ models
 *.egg-info/
 wandb/
 review/generated/
+tmp/
+experiments/
 *.md

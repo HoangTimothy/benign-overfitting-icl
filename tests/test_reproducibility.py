@@ -99,6 +99,14 @@ def test_finite_task_pool_roundtrip(tmp_path):
     torch.testing.assert_close(resumed().w_b, expected, rtol=0, atol=0)
 
 
+def test_reject_combining_finite_pool_and_seeded_examples_before_training():
+    args = config("smoke.yaml")
+    args.training.num_tasks = 7
+    args.training.num_training_examples = 19
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        train(torch.nn.Linear(5, 1), args)
+
+
 def test_sdpa_math_reference():
     # Test the attention equation itself on the available host. Production
     # Transformer/training entry points remain CUDA-only.
@@ -143,7 +151,7 @@ def tiny_model():
 
 
 @pytest.mark.cuda
-@pytest.mark.parametrize("num_tasks,num_examples", [(None, None), (7, None), (None, 19), (7, 19)])
+@pytest.mark.parametrize("num_tasks,num_examples", [(None, None), (7, None), (None, 19)])
 def test_interrupted_matches_uninterrupted(tmp_path, num_tasks, num_examples):
     args = config("smoke.yaml")
     args.seed = 43

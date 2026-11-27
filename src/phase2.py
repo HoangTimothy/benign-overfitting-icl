@@ -1,4 +1,4 @@
-"""bo.pdf Phase II, Eqs. (7)-(10): fresh noisy linear classification tasks.
+"""Noisy linear classification with fresh tasks or a fixed Gaussian weight pool.
 
 Labels are sampled once per prompt and retained for every evaluation protocol.
 The two corruption mechanisms are mutually exclusive. sign(0) is defined as +1;
@@ -35,12 +35,16 @@ class ClassificationLabels:
 class Phase2Classification:
     def __init__(
         self, n_dims, batch_size, pool_dict=None, seeds=None,
-        corruption="flip", eta=None, noise_std=None, bias=0.0,
+        corruption="flip", eta=None, noise_std=None, bias=0.0, pool_seed=2000003,
     ):
         if n_dims < 1 or batch_size < 1:
             raise ValueError("n_dims and batch_size must be positive")
-        if pool_dict is not None or seeds is not None:
-            raise ValueError("Phase II requires fresh independent tasks; finite pools/seeds are disabled")
+        if seeds is not None:
+            raise ValueError("Per-example seeds are disabled; use a fixed weight pool instead")
+        if isinstance(pool_seed, bool) or not isinstance(pool_seed, int) or not 0 <= pool_seed < 2**63:
+            raise ValueError("pool_seed must be an integer in [0,2**63)")
+        self.pool_dict = pool_dict
+        self.pool_indices = None
         if not math.isfinite(bias):
             raise ValueError("bias must be finite")
         self.n_dims, self.b_size = n_dims, batch_size
@@ -61,11 +65,27 @@ class Phase2Classification:
         else:
             raise ValueError("corruption must be 'flip' or 'probit'")
         # Eq. (7): do not normalize to the sphere; the prior is Gaussian I_d/d.
-        self.w_b = torch.randn(batch_size, n_dims, 1) / math.sqrt(n_dims)
+        if pool_dict is None:
+            self.w_b = torch.randn(batch_size, n_dims, 1) / math.sqrt(n_dims)
+        else:
+            weights = pool_dict.get("w")
+            if (not isinstance(weights, torch.Tensor) or weights.ndim != 3
+                    or weights.shape[1:] != (n_dims, 1) or len(weights) < 1
+                    or weights.device.type != "cpu" or weights.dtype != torch.float32
+                    or not torch.isfinite(weights).all()):
+                raise ValueError("Pool w must be finite CPU FP32 with shape (M,d,1), M>=1")
+            # Uniform WITH replacement: correct even when M < batch_size.
+            self.pool_indices = torch.randint(len(weights), (batch_size,))
+            self.w_b = weights[self.pool_indices]
 
     @staticmethod
-    def generate_pool_dict(*args, **kwargs):
-        raise ValueError("Phase II requires fresh independent tasks, not a finite task pool")
+    def generate_pool_dict(n_dims, num_tasks, pool_seed=2000003, **kwargs):
+        if isinstance(num_tasks, bool) or not isinstance(num_tasks, int) or num_tasks < 1:
+            raise ValueError("num_tasks must be a positive integer")
+        if isinstance(pool_seed, bool) or not isinstance(pool_seed, int) or not 0 <= pool_seed < 2**63:
+            raise ValueError("pool_seed must be an integer in [0,2**63)")
+        generator = torch.Generator().manual_seed(pool_seed)
+        return {"w": torch.randn(num_tasks, n_dims, 1, generator=generator) / math.sqrt(n_dims)}
 
     def sample_labels(self, xs):
         if xs.shape[0] != self.b_size or xs.shape[-1] != self.n_dims:
@@ -92,7 +112,7 @@ class Phase2Classification:
 
 
 def validate_phase2_config(args):
-    """The Phase II protocol has fixed d,m and fresh tasks at every update."""
+    """Fixed d,m; fresh prompts, optionally sampled from a fixed task pool."""
     if args.training.task != "phase2_classification":
         return
     if args.training.data != "gaussian" or set(args.training.data_kwargs or {}) - {"rho"}:
@@ -100,8 +120,11 @@ def validate_phase2_config(args):
     rho = (args.training.data_kwargs or {}).get("rho", 0.0)
     if not 0 <= rho < 1:
         raise ValueError("Phase II rho must lie in [0,1)")
-    if args.training.num_tasks is not None or args.training.num_training_examples is not None:
-        raise ValueError("Phase II requires fresh tasks and features at every training update")
+    if args.training.num_training_examples is not None:
+        raise ValueError("Phase II requires fresh features/noise, even with a fixed weight pool")
+    size = args.training.num_tasks
+    if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size < 1):
+        raise ValueError("num_tasks must be null (fresh) or a positive pool size")
     dims, points = args.training.curriculum.dims, args.training.curriculum.points
     if dims.start != args.model.n_dims or dims.end != args.model.n_dims:
         raise ValueError("Phase II must use the full, fixed input dimension d")

@@ -45,7 +45,7 @@ def test_confirmed_phase2_setup():
 def test_reject_departure_from_phase2_protocol(change):
     args = config("phase2.yaml")
     if change == "pool":
-        args.training.num_tasks = 100
+        args.training.num_tasks = 0
     elif change == "examples":
         args.training.num_training_examples = 100
     elif change == "curriculum":
@@ -77,7 +77,7 @@ def test_gaussian_prior_and_independent_flip_rate():
     {"corruption": "flip", "noise_std": 1},
     {"corruption": "probit", "eta": 0.1},
     {"corruption": "probit", "noise_std": 0},
-    {"seeds": [1]}, {"pool_dict": {"w": torch.zeros(1, 20, 1)}},
+    {"seeds": [1]}, {"pool_dict": {"w": torch.zeros(1, 19, 1)}},
 ])
 def test_invalid_corruption_or_nonfresh_tasks(kwargs):
     with pytest.raises(ValueError):

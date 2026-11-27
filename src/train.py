@@ -45,6 +45,8 @@ def sample_seeds(total_seeds, count):
 
 def train(model, args):
     validate_phase2_config(args)
+    if args.training.num_tasks is not None and args.training.num_training_examples is not None:
+        raise ValueError("A finite task pool and finite seeded examples are mutually exclusive")
     device = next(model.parameters()).device
     resolve_device(device)
     configure_backend(args.deterministic)
@@ -107,6 +109,13 @@ def train(model, args):
     # particular, never regenerate a finite task pool after restoring RNG.
     if state is not None:
         restore_rng_state(state["rng_state"])
+    if not args.test_run:
+        # Write only AFTER checkpoint configuration/runtime validation. A failed
+        # resume must never replace the config describing an existing checkpoint.
+        config_path = os.path.join(args.out_dir, "config.yaml")
+        with open(config_path + ".tmp", "w", encoding="utf-8") as fp:
+            yaml.safe_dump(unmunchify(args), fp, sort_keys=False)
+        os.replace(config_path + ".tmp", config_path)
     pbar = tqdm(range(starting_step, args.training.train_steps))
 
     num_training_examples = args.training.num_training_examples
@@ -197,7 +206,8 @@ def train(model, args):
 
         curriculum.update()
 
-        pbar.set_description(f"loss {loss}")
+        if i % 100 == 0:
+            pbar.set_description(f"loss {loss:.5f}", refresh=False)
         if (i % args.training.save_every_steps == 0 or i == args.training.train_steps - 1) and not args.test_run:
             training_state = {
                 "checkpoint_version": 2,
@@ -270,8 +280,5 @@ if __name__ == "__main__":
         if not os.path.exists(out_dir):
             os.makedirs(out_dir)
         args.out_dir = out_dir
-
-        with open(os.path.join(out_dir, "config.yaml"), "w") as yaml_file:
-            yaml.dump(args.__dict__, yaml_file, default_flow_style=False)
 
     main(args)

@@ -8,7 +8,7 @@ it never silently substitutes clean risk or oracle risk for excess risk.
 """
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
@@ -23,7 +23,7 @@ from phase2 import Phase2Classification, binary_labels, validate_phase2_config
 from runtime import capture_rng_state, restore_rng_state, configure_reproducibility, resolve_device, runtime_signature
 from samplers import get_data_sampler
 
-PROTOCOL_VERSION = "phase2-v1"
+PROTOCOL_VERSION = "phase2-pool-v2"
 
 
 @dataclass
@@ -36,9 +36,11 @@ class EvaluationSettings:
     bayes_samples: int = 0
     bayes_min_ess: float = 100.0
     save_per_task: bool = True
+    task_distribution: str = "fresh"
+    pool_chunk_size: int = 1024
 
     def __post_init__(self):
-        for name in ("num_tasks", "batch_size", "query_chunk_size"):
+        for name in ("num_tasks", "batch_size", "query_chunk_size", "pool_chunk_size"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -48,6 +50,10 @@ class EvaluationSettings:
             raise ValueError("bayes_samples must be a nonnegative integer")
         if not math.isfinite(self.bayes_min_ess) or self.bayes_min_ess < 1:
             raise ValueError("bayes_min_ess must be finite and >=1")
+        if self.task_distribution not in {"fresh", "train_pool"}:
+            raise ValueError("task_distribution must be fresh or train_pool")
+        if self.task_distribution == "train_pool" and self.bayes_samples:
+            raise ValueError("Gaussian-prior importance sampling is only valid for fresh tasks")
 
 
 def append_query(context_x, context_y, query_x):
@@ -113,6 +119,36 @@ def importance_bayes_clean_probability(context_x, context_y, query_x, task, n_sa
     return positive_probability, ess
 
 
+def pool_fingerprint(pool_dict):
+    if pool_dict is None:
+        return None
+    weights = pool_dict["w"].detach().cpu().contiguous()
+    return hashlib.sha256(weights.numpy().tobytes()).hexdigest()
+
+
+def pool_clean_probability(context_x, context_y, query_x, task, pool_dict, chunk_size=1024):
+    """Exact posterior summation under the uniform TRAINING pool prior.
+
+    This is the ID Bayes rule. On fresh tasks it is a mismatched-prior retrieval
+    diagnostic, never an OOD Bayes optimum. Work in FP64 and chunk over the pool.
+    """
+    b = len(context_x)
+    denominator = torch.full((b,), -torch.inf, device=context_x.device, dtype=torch.float64)
+    positive = denominator.clone()
+    for weights in pool_dict["w"].split(chunk_size):
+        w = weights[:, :, 0].to(device=context_x.device, dtype=torch.float64)
+        scores = torch.einsum("bmd,sd->bsm", context_x.double(), w) + task.bias
+        if task.corruption == "flip":
+            match = binary_labels(scores) == context_y[:, None]
+            log_likelihood = match.double().sum(-1) * (math.log1p(-task.eta) - math.log(task.eta)) + context_x.shape[1] * math.log(task.eta)
+        else:
+            log_likelihood = torch.special.log_ndtr(context_y[:, None].double() * scores / task.noise_std).sum(-1)
+        query_scores = query_x.double() @ w.T + task.bias
+        denominator = torch.logaddexp(denominator, log_likelihood.logsumexp(-1))
+        positive = torch.logaddexp(positive, log_likelihood.masked_fill(query_scores < 0, -torch.inf).logsumexp(-1))
+    return (positive - denominator).exp().clamp(0, 1)
+
+
 def mean_and_se(values):
     x = torch.as_tensor(values, dtype=torch.float64)
     return {"mean": x.mean().item(), "se_over_tasks": x.std().item() / math.sqrt(len(x)) if len(x) > 1 else None}
@@ -131,7 +167,7 @@ def subset_accuracy(records, correct_key, count_key):
 
 
 def summarize(records, corruption, eta, settings):
-    metric_keys = [key for key in records[0] if not key.endswith("_count") and not key.endswith("_correct") and not key.startswith("bayes_")]
+    metric_keys = [key for key in records[0] if not key.endswith("_count") and not key.endswith("_correct") and not key.startswith("bayes_") and key != "task_pool_index"]
     metrics = {key: mean_and_se([r[key] for r in records]) for key in metric_keys}
     metrics["corrupted_memorization"] = subset_accuracy(records, "corrupted_mem_correct", "corrupted_count")
     metrics["copy_corrupted_memorization"] = subset_accuracy(records, "copy_corrupted_mem_correct", "corrupted_count")
@@ -165,11 +201,16 @@ def summarize(records, corruption, eta, settings):
 
 
 @torch.inference_mode()
-def evaluate_phase2(model, conf, settings=None):
+def evaluate_phase2(model, conf, settings=None, pool_dict=None):
     if conf.training.task != "phase2_classification":
         raise ValueError("Phase II evaluation requires a Phase II classification checkpoint")
     validate_phase2_config(conf)
     settings = settings or EvaluationSettings(**dict(conf.get("phase2_eval") or {}))
+    if settings.task_distribution == "train_pool" and pool_dict is None:
+        raise ValueError("ID evaluation requires the actual saved training weight pool")
+    if pool_dict is not None:
+        if len(pool_dict["w"]) != conf.training.num_tasks:
+            raise ValueError("Saved training pool size differs from config")
     if settings.seed == conf.seed:
         raise ValueError("Use a distinct evaluation seed for disjoint fresh evaluation tasks")
     device = resolve_device(next(model.parameters()).device)
@@ -182,7 +223,9 @@ def evaluate_phase2(model, conf, settings=None):
         sampler = get_data_sampler(conf.training.data, n_dims, **(conf.training.data_kwargs or {}))
         for start in range(0, settings.num_tasks, settings.batch_size):
             b = min(settings.batch_size, settings.num_tasks - start)
-            task = Phase2Classification(n_dims, b, **conf.training.task_kwargs)
+            task = Phase2Classification(n_dims, b,
+                pool_dict=pool_dict if settings.task_distribution == "train_pool" else None,
+                **conf.training.task_kwargs)
             # Draw once: the last state is the unseen Markov continuation.
             xs = sampler.sample_xs(n_points, b)
             labels = task.sample_labels(xs)
@@ -198,12 +241,17 @@ def evaluate_phase2(model, conf, settings=None):
             noisy_context = corrupted[:, :-1]
             loo = binary_labels(self_query_logits(model, cx, cy, settings.query_chunk_size, True)) if settings.leave_one_out else None
             probabilities, ess = (importance_bayes_clean_probability(cx, cy, q, task, settings.bayes_samples) if settings.bayes_samples else (None, None))
+            pool_probability = (pool_clean_probability(cx, cy, q, task, pool_dict, settings.pool_chunk_size)
+                                if pool_dict is not None else None)
+            average_prediction = binary_labels((cy[:, :, None] * cx).mean(1).mul(q).sum(-1))
             for j in range(b):
                 r = {
                     "fresh_prompt_bce": fresh_bce[j].item(),
                     "memorization_error": (mem[j] != cy[j]).float().mean().item(),
                     "query_clean_error": float(query_prediction[j] != clean[j, -1]),
                     "query_noisy_error": float(query_prediction[j] != ys[j, -1]),
+                    "query_bce": F.softplus(-ys[j, -1] * prefix_logits[j, -1]).item(),
+                    "averaging_query_clean_error": float(average_prediction[j] != clean[j, -1]),
                     "copy_memorization_error": (copied[j] != cy[j]).float().mean().item(),
                     "copy_query_clean_error": float(copy_query[j] != clean[j, -1]),
                     "copy_query_noisy_error": float(copy_query[j] != ys[j, -1]),
@@ -214,6 +262,15 @@ def evaluate_phase2(model, conf, settings=None):
                 if task.corruption == "flip":
                     expected_noisy = task.eta + (1 - 2 * task.eta) * r["query_clean_error"]
                     r["query_noisy_identity_residual"] = r["query_noisy_error"] - expected_noisy
+                if task.pool_indices is not None:
+                    # The index is an identifier, not a metric for summarize().
+                    r["task_pool_index"] = int(task.pool_indices[j])
+                if pool_probability is not None:
+                    p_pool = pool_probability[j].item()
+                    r["pool_classifier_query_clean_error"] = float((1 if p_pool >= 0.5 else -1) != clean[j, -1].item())
+                    if settings.task_distribution == "train_pool":
+                        r["id_bayes_clean_risk"] = min(p_pool, 1 - p_pool)
+                        r["id_clean_excess_risk"] = r["query_clean_error"] - r["id_bayes_clean_risk"]
                 if loo is not None:
                     r["leave_one_out_error"] = (loo[j] != cy[j]).float().mean().item()
                     r["corrupted_loo_correct"] = int(((loo[j] == cy[j]) & noisy_context[j]).sum())
@@ -227,9 +284,16 @@ def evaluate_phase2(model, conf, settings=None):
         result["metadata"] = {
             "protocol": PROTOCOL_VERSION, "source": "bo.pdf Phase II Eqs. (7)-(13)",
             "d": n_dims, "m": n_points - 1,
+            "model": unmunchify(conf.model),
+            "parameter_count": sum(parameter.numel() for parameter in model.parameters()),
             "task_kwargs": unmunchify(conf.training.task_kwargs),
             "data_kwargs": unmunchify(conf.training.data_kwargs),
             "evaluation": asdict(settings), "runtime": runtime_signature(),
+            "task_distribution": settings.task_distribution,
+            "training_pool_size": conf.training.num_tasks,
+            "training_pool_sha256": pool_fingerprint(pool_dict),
+            "pool_baseline": "exact discrete-prior posterior; Bayes only on ID" if pool_dict is not None else None,
+            "uncertainty": "SE over independently sampled prompts conditional on the saved pool; seed variation reported separately",
             "copy_unseen_fallback": "+1", "sign_at_zero": "+1",
         }
         if settings.save_per_task:
@@ -249,6 +313,11 @@ def evaluate_run(run_path, step=-1, cache=True, **overrides):
     validate_phase2_config(conf)
     settings = EvaluationSettings(**{**dict(conf.get("phase2_eval") or {}), **overrides})
     checkpoint = run_path / ("state.pt" if step == -1 else f"model_{step}.pt")
+    pool_dict = None
+    if conf.training.num_tasks is not None:
+        pool_dict = torch.load(run_path / "state.pt", weights_only=True, map_location="cpu")["task_pool_dict"]
+        if pool_dict is None:
+            raise ValueError("Finite-pool run is missing its actual training pool")
     with checkpoint.open("rb") as fp:
         digest = hashlib.file_digest(fp, "sha256").hexdigest()
     config_digest = hashlib.sha256(json.dumps(unmunchify(conf), sort_keys=True).encode()).hexdigest()
@@ -256,12 +325,15 @@ def evaluate_run(run_path, step=-1, cache=True, **overrides):
     if cache and output.exists():
         saved = json.loads(output.read_text(encoding="utf-8"))
         meta = saved.get("metadata", {})
-        if (meta.get("checkpoint_sha256"), meta.get("config_sha256"), meta.get("protocol"), meta.get("evaluation")) == (digest, config_digest, PROTOCOL_VERSION, asdict(settings)):
+        if (meta.get("checkpoint_sha256"), meta.get("config_sha256"), meta.get("protocol"), meta.get("evaluation"), meta.get("training_pool_sha256")) == (digest, config_digest, PROTOCOL_VERSION, asdict(settings), pool_fingerprint(pool_dict)):
             return saved
     old_rng = capture_rng_state()
     try:
         model, _ = get_model_from_run(run_path, step)
-        result = evaluate_phase2(model, conf, settings)
+        result = evaluate_phase2(model, conf, settings, pool_dict)
+        if pool_dict is not None and settings.task_distribution == "fresh":
+            result["id_evaluation"] = evaluate_phase2(model, conf,
+                replace(settings, task_distribution="train_pool", bayes_samples=0), pool_dict)
     finally:
         restore_rng_state(old_rng)
     result["metadata"].update(checkpoint_sha256=digest, config_sha256=config_digest, checkpoint=str(checkpoint))
