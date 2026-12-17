@@ -1,0 +1,95 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=1.8cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{float}
+\usepackage{hyperref}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    urlcolor=blue!60!black
+}
+
+\title{\textbf{Temporal-ICL Experiment Summary Report}}
+\author{Configuration, Plot Guide, and Confirmation Results}
+\date{December 16, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Experimental Setup \& Configuration}
+\begin{itemize}
+    \item \textbf{Data \& Task}: AR(1) feature sequences with correlation $\rho \in \{0, 0.9\}$, dimension $d=20$, context length $m=40$. Each prompt samples a fresh task vector $w \sim \mathcal{N}(0, I/d)$, with independent Gaussian label noise on context points.
+    \item \textbf{Model \& Optimization}: Transformer (Garg Tiny), batch size $64$, FP32 precision.
+    \item \textbf{Distinguishing Train vs. Test on Plots}:
+    \begin{itemize}
+        \item \textbf{Line Color = Training Regime}: The model is trained with the final query being \textit{independent} ($a=0$, typically blue) or \textit{sequential} ($a=0.9$, typically red), or a \textit{mixture} of both.
+        \item \textbf{Panel = Evaluation (Test) Task}: At each checkpoint, the model is frozen and evaluated on the same fixed test set (256 tasks in \texttt{large200k}, or 2 held-out cohorts $\times$ 1,024 tasks in \texttt{heldout}).
+    \end{itemize}
+\end{itemize}
+
+\section{Key Concepts Explained}
+\begin{itemize}
+    \item \textbf{Evaluation Coupling ($a$)}: Correlation between the test query and the last context point $x_m$: $x_q(a) = a x_m + \sqrt{1-a^2}\,z$. Here $a=0$ is an independent query, and $a=\rho=0.9$ is the natural next step of the AR(1) sequence.
+    \item \textbf{Bayes Excess (Excess MSE)}: $\text{MSE}_{\text{Transformer}} - \text{MSE}_{\text{Bayes}}$, subtracting the intrinsic statistical difficulty (full-context Bayes is optimal Ridge regression). Values near $0$ indicate near-optimal task inference.
+    \item \textbf{Innovation}: The fresh component $\sqrt{1-a^2}\,z$ independent of $x_m$. Measured via half-difference predictions on $q_+ = a x_m + \sqrt{1-a^2}z$ and $q_- = a x_m - \sqrt{1-a^2}z$, canceling out signals tied to $x_m$.
+    \item \textbf{Moving Anchor \& Preserving Anchor}: \textit{Moving Anchor} moves the last context pair $(x_m, y_m)$ to an earlier position while keeping the query fixed, testing positional reliance. \textit{Preserving Anchor} shuffles earlier pairs while keeping $(x_m, y_m)$ at the end as a control.
+\end{itemize}
+
+\section{Main Figures \& Reading Guide}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{all_plots/large200k__focus-rho09.png}
+    \caption{\textbf{Learning Curves 0--200k Steps ($\rho=0.9$)}. \textbf{X-axis}: Training steps (log scale, vertical dashed line at 100k). \textbf{Y-axis}: Clean test MSE (lower is better). \textbf{Legend}: Blue = trained on independent query; Red = trained on sequential query; solid line = 3-seed mean, shaded band = $\pm 1$ SD. \textbf{Insight}: The red branch learns sequential queries early but degrades on independent queries; the blue branch plateaus until 30k--50k steps before dropping sharply on both panels.}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{all_plots/large400k__focus-rho09-400k.png}
+    \caption{\textbf{Extension to 400k Steps ($\rho=0.9$)}. \textbf{Axes \& Legend}: Same as above, extended to 400k steps. \textbf{Insight}: Doubling the training budget only slightly reduces the red branch's independent error (1.375 $\to$ 1.278), leaving a large gap to the blue branch (0.549).}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{all_plots/large200k__rho09-heatmap.png}
+    \caption{\textbf{Heatmap over Evaluation Coupling $a$ (0--200k, $\rho=0.9$)}. \textbf{X-axis}: Training steps. \textbf{Y-axis}: Evaluation coupling $a \in [0, 0.9]$. \textbf{Color}: Test MSE (darker/cooler is lower). \textbf{Insight}: The red branch's low-error region stays confined to large $a$ (near the last point), whereas the blue branch expands downward toward $a=0$.}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{all_plots/mix200k__mix-heldout.png}
+    \caption{\textbf{Mixing Independent Queries During Training (0\%, 10\%, 50\%, 100\%)}. \textbf{X-axis}: Training steps (50k--200k). \textbf{Y-axis}: Clean MSE on held-out tasks. \textbf{Insight}: Mixing just 10\% independent queries sharply cuts independent error (1.375 $\to$ 0.773); 50\% achieves the best balance on both metrics.}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.95\textwidth]{all_plots/confirm200k__confirm-mix-heldout.png}
+    \caption{\textbf{Independent Confirmation on 6 New Seeds (3--8): 0\% vs. 50\%}. \textbf{X-axis}: Training steps (50k--200k). \textbf{Y-axis}: Clean MSE on 2 held-out cohorts $\times$ 1,024 tasks. \textbf{Legend}: Red = \texttt{mix=0.0} (0\%); Blue = \texttt{mix=0.5} (50\%); thin lines = individual seeds, error bars = $\pm 1$ SD.}
+\end{figure}
+
+\section{Confirmation Results Summary (\texttt{confirm200k})}
+At 200,000 steps across 6 new training seeds (3--8) and 2 held-out cohorts $\times$ 1,024 tasks:
+
+\begin{table}[H]
+    \centering
+    \begin{tabular}{lcc}
+        \toprule
+        \textbf{Training Regime} & \textbf{Independent Query MSE ($a=0$)} $\downarrow$ & \textbf{Sequential Query MSE ($a=0.9$)} $\downarrow$ \\
+        \midrule
+        0\% independent query (\texttt{mix=0.0}) & $1.479 \pm 0.029$ & $0.195 \pm 0.002$ \\
+        50\% independent query (\texttt{mix=0.5}) & $0.603 \pm 0.074$ & $0.181 \pm 0.022$ \\
+        \textbf{Paired Difference (\texttt{0.5 - 0.0})} & \textbf{$-0.876 \pm 0.091$} & \textbf{$-0.014 \pm 0.022$} \\
+        \bottomrule
+    \end{tabular}
+    \caption{Confirmation results (\texttt{confirm200k}) at 200,000 steps.}
+\end{table}
+
+\textbf{Conclusion}: Mixing 50\% independent queries during training activates latent task inference $w$ (reducing independent query error by $-0.876$) while preserving sequential prediction performance ($-0.014$).
+
+\end{document}
